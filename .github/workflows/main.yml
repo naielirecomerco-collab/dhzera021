@@ -28,7 +28,17 @@ jobs:
         shell: powershell
         run: |
           & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:GITHUB_WORKSPACE\persist\bootstrap.ps1"
-          if ($LASTEXITCODE -ne 0) { Write-Warning "bootstrap rc=$LASTEXITCODE" }
+          if ($LASTEXITCODE -ne 0) { throw "bootstrap falhou rc=$LASTEXITCODE" }
+
+      - name: Exigir Tailscale conectado
+        shell: powershell
+        run: |
+          if (-not $env:TAILSCALE_IP) {
+            Write-Host '--- bootstrap.log (tail) ---'
+            Get-Content C:\flycode\bootstrap.log -Tail 40 -ErrorAction SilentlyContinue
+            throw 'Tailscale nao conectou neste boot (TAILSCALE_IP vazio)'
+          }
+          Write-Host "Tailscale OK: $env:TAILSCALE_IP"
 
       - name: Preparar perfil do Skyro (setup_user como Skyro)
         shell: powershell

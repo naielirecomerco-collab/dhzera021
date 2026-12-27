@@ -180,8 +180,22 @@ try {
         Remove-Item -Force $msi -ErrorAction SilentlyContinue
         Start-Sleep -Seconds 2
     }
+    # Para o servico e espera o tailscaled sair de verdade antes de trocar o state
+    # (o MSI recem-instalado sobe o daemon; se ele ainda estiver vivo pode sobrescrever o state copiado).
     Stop-Service -Name Tailscale -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Seconds 2
+    $stopDeadline = (Get-Date).AddSeconds(25)
+    while ((Get-Date) -lt $stopDeadline) {
+        $svc = Get-Service -Name Tailscale -ErrorAction SilentlyContinue
+        $procs = @(Get-Process -Name tailscaled, tailscale-ipn -ErrorAction SilentlyContinue)
+        if ((-not $svc -or $svc.Status -eq 'Stopped') -and $procs.Count -eq 0) { break }
+        Start-Sleep -Seconds 1
+    }
+    $still = @(Get-Process -Name tailscaled -ErrorAction SilentlyContinue)
+    if ($still.Count -gt 0) {
+        Log 'tailscaled ainda ativo apos Stop-Service; encerrando para copiar state com seguranca'
+        $still | Stop-Process -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 2
+    }
 
     $stagedState = Join-Path $WorkRoot 'state\tailscale\server-state.conf'
     if (Test-Path -LiteralPath $stagedState) {
@@ -199,40 +213,53 @@ try {
     }
 
     try { Start-Service -Name Tailscale -ErrorAction Stop } catch { Log "aviso Start-Service Tailscale: $_" }
-
-    # Espera o daemon carregar o state restaurado e obter IP (stderr do CLI nao pode abortar)
-    $deadline = (Get-Date).AddSeconds(45)
-    while ((Get-Date) -lt $deadline) {
-        $r = Invoke-NativeQuiet -FilePath $TsExe -Arguments @('ip', '-4')
-        $tsIp = Get-Ipv4 $r.Output
-        if ($tsIp) { break }
-        Start-Sleep -Seconds 2
+    $startDeadline = (Get-Date).AddSeconds(20)
+    while ((Get-Date) -lt $startDeadline) {
+        $svcNow = Get-Service -Name Tailscale -ErrorAction SilentlyContinue
+        if ($svcNow -and $svcNow.Status -eq 'Running') { break }
+        Start-Sleep -Seconds 1
     }
 
-    if (-not $tsIp) {
-        Log 'Tailscale ainda sem IP; tentando tailscale up com a identidade restaurada'
-        $up = Invoke-NativeQuiet -FilePath $TsExe -Arguments @('up', '--hostname=flycode-win')
-        $deadline2 = (Get-Date).AddSeconds(60)
-        while ((Get-Date) -lt $deadline2) {
-            $r2 = Invoke-NativeQuiet -FilePath $TsExe -Arguments @('ip', '-4')
-            $tsIp = Get-Ipv4 $r2.Output
-            if ($tsIp) { break }
+    $script:TsExeLocal = $TsExe
+    function Wait-TsIp([int]$Seconds) {
+        $until = (Get-Date).AddSeconds($Seconds)
+        $found = ''
+        while ((Get-Date) -lt $until) {
+            $r = Invoke-NativeQuiet -FilePath $script:TsExeLocal -Arguments @('ip', '-4')
+            $found = Get-Ipv4 $r.Output
+            if ($found) { break }
             Start-Sleep -Seconds 2
         }
-        if (-not $tsIp) { Log ("tailscale up sem IP: " + (($up.Output -split "`n" | Select-Object -Last 3) -join ' | ')) }
+        return $found
+    }
+    function Get-TsDiag {
+        $d = Invoke-NativeQuiet -FilePath $script:TsExeLocal -Arguments @('status', '--json')
+        $bs = ''
+        try { $sj = $d.Output | ConvertFrom-Json; $bs = [string]$sj.BackendState } catch {}
+        return ("rc=$($d.Code) backend=$bs")
+    }
+
+    # Espera o daemon carregar o state restaurado e obter IP.
+    $tsIp = Wait-TsIp 75
+    if (-not $tsIp) { Log ("Tailscale sem IP apos 75s (" + (Get-TsDiag) + "); retomando com tailscale up") }
+
+    # O handoff pode sobrepor por alguns segundos o tailscaled antigo; tenta algumas vezes.
+    for ($attempt = 1; $attempt -le 4 -and -not $tsIp; $attempt++) {
+        $up = Invoke-NativeQuiet -FilePath $TsExe -Arguments @('up', '--hostname=flycode-win', '--timeout=25s')
+        $upMsg = (($up.Output -split "`n" | Where-Object { $_ -match '\S' } | Select-Object -Last 2) -join ' | ') -replace 'https?://\S+', '<url>'
+        Log ("tailscale up tentativa $attempt/4 rc=$($up.Code): " + $upMsg)
+        $tsIp = Wait-TsIp 45
+        if ($tsIp) { break }
+        Log ("Tailscale ainda sem IP (" + (Get-TsDiag) + "); aguardando 20s")
+        Start-Sleep -Seconds 20
     }
 
     if (-not $tsIp -and $TsAuthKey) {
         Log 'state nao conectou; tentando authkey do secret'
-        $up2 = Invoke-NativeQuiet -FilePath $TsExe -Arguments @('up', "--authkey=$TsAuthKey", '--hostname=flycode-win')
-        $deadline3 = (Get-Date).AddSeconds(60)
-        while ((Get-Date) -lt $deadline3) {
-            $r3 = Invoke-NativeQuiet -FilePath $TsExe -Arguments @('ip', '-4')
-            $tsIp = Get-Ipv4 $r3.Output
-            if ($tsIp) { break }
-            Start-Sleep -Seconds 2
-        }
-        if (-not $tsIp) { Log ("tailscale authkey sem IP: " + (($up2.Output -split "`n" | Select-Object -Last 3) -join ' | ')) }
+        $up2 = Invoke-NativeQuiet -FilePath $TsExe -Arguments @('up', "--authkey=$TsAuthKey", '--hostname=flycode-win', '--timeout=30s')
+        $up2Msg = (($up2.Output -split "`n" | Where-Object { $_ -match '\S' } | Select-Object -Last 2) -join ' | ') -replace 'https?://\S+', '<url>'
+        Log ("tailscale authkey rc=$($up2.Code): " + $up2Msg)
+        $tsIp = Wait-TsIp 60
     }
 
     if ($tsIp) {

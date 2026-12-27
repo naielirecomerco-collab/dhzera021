@@ -452,14 +452,45 @@ function Sync-Once([switch]$DoDb) {
     }
 
     # Tailscale node state (identidade + chaves -> mesmo IP no proximo boot)
+    # Guarda: so sobrescreve o state do repo se o no vivo estiver conectado (tem IP)
+    # e tiver a MESMA _machinekey do state ja salvo. Evita trocar a identidade boa
+    # (flycode-win) por um no errado/vazio se o Tailscale falhar num boot.
     $tsState = 'C:\ProgramData\Tailscale\server-state.conf'
     try {
         if (Test-Path -LiteralPath $tsState -ErrorAction SilentlyContinue) {
-            New-Item -ItemType Directory -Force -Path (Join-Path $RepoDir 'state\tailscale') | Out-Null
-            Copy-Item -LiteralPath $tsState -Destination (Join-Path $RepoDir 'state\tailscale\server-state.conf') -Force -ErrorAction SilentlyContinue
-        }
-        if (Test-Path -LiteralPath 'C:\ProgramData\Tailscale\files' -ErrorAction SilentlyContinue) {
-            $null = Invoke-Robocopy -Src 'C:\ProgramData\Tailscale\files' -Dst (Join-Path $RepoDir 'state\tailscale\files') -Mirror
+            $tsExe = Join-Path $env:ProgramFiles 'Tailscale\tailscale.exe'
+            $liveIp = ''
+            if (Test-Path -LiteralPath $tsExe) {
+                $ipRes = Invoke-NativeQuiet -FilePath $tsExe -Arguments @('ip', '-4')
+                foreach ($line in ($ipRes.Output -split "`n")) {
+                    $t = $line.Trim()
+                    if ($t -match '^\d{1,3}(\.\d{1,3}){3}$') { $liveIp = $t; break }
+                }
+            }
+            $liveJ = $null
+            try { $liveJ = (Get-Content -LiteralPath $tsState -Raw -ErrorAction Stop) | ConvertFrom-Json } catch { $liveJ = $null }
+            $repoTs = Join-Path $RepoDir 'state\tailscale\server-state.conf'
+            $repoJ = $null
+            if (Test-Path -LiteralPath $repoTs) {
+                try { $repoJ = (Get-Content -LiteralPath $repoTs -Raw -ErrorAction Stop) | ConvertFrom-Json } catch { $repoJ = $null }
+            }
+            $liveKey = if ($liveJ) { [string]$liveJ._machinekey } else { '' }
+            $repoKey = if ($repoJ) { [string]$repoJ._machinekey } else { '' }
+            $accept = $false
+            if ($liveIp -and $liveJ -and ($liveJ.PSObject.Properties.Name -contains '_profiles') -and $liveKey) {
+                if (-not $repoJ) { $accept = $true }
+                elseif ($repoKey -and ($repoKey -eq $liveKey)) { $accept = $true }
+            }
+            if ($accept) {
+                New-Item -ItemType Directory -Force -Path (Join-Path $RepoDir 'state\tailscale') | Out-Null
+                Copy-Item -LiteralPath $tsState -Destination $repoTs -Force -ErrorAction SilentlyContinue
+                if (Test-Path -LiteralPath 'C:\ProgramData\Tailscale\files' -ErrorAction SilentlyContinue) {
+                    $null = Invoke-Robocopy -Src 'C:\ProgramData\Tailscale\files' -Dst (Join-Path $RepoDir 'state\tailscale\files') -Mirror
+                }
+                Log "tailscale state atualizado no repo (ip=$liveIp, mesma identidade)"
+            } else {
+                Log ("tailscale state vivo ignorado (ip='$liveIp', identidade diferente/ausente; repo preservado)")
+            }
         }
     } catch { }
 
