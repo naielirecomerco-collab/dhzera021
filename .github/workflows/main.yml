@@ -3,148 +3,168 @@ name: RDP
 on:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
+# so existe UM job ativo por vez: quando o proximo comeca, ele cancela o anterior
+concurrency:
+  group: rdp-chain
+  cancel-in-progress: true
+
 jobs:
   secure-rdp:
     runs-on: windows-latest
-    timeout-minutes: 3600
+    timeout-minutes: 360   # limite real do GitHub-hosted runner = 6h; o handoff dispara em 5h40
+    env:
+      GH_PAT: ${{ secrets.GH_PAT }}
+      RDP_PASSWORD: ${{ secrets.RDP_PASSWORD }}
+      TS_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
 
     steps:
-      - name: Configure RDP
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Bootstrap (usuario, RDP, Tailscale, workspace, servicos)
         shell: powershell
         run: |
-          $rdpPath = 'HKLM:\System\CurrentControlSet\Control\Terminal Server'
-          $tcpPath = 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp'
+          & powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:GITHUB_WORKSPACE\persist\bootstrap.ps1"
+          if ($LASTEXITCODE -ne 0) { Write-Warning "bootstrap rc=$LASTEXITCODE" }
 
-          Set-ItemProperty -Path $rdpPath -Name 'fDenyTSConnections' -Value 0 -Force
-          Set-ItemProperty -Path $tcpPath -Name 'UserAuthentication' -Value 0 -Force
-          Set-ItemProperty -Path $tcpPath -Name 'SecurityLayer' -Value 0 -Force
-
-          netsh advfirewall firewall delete rule name="RDP-Tailscale" 2>$null
-          netsh advfirewall firewall add rule name="RDP-Tailscale" dir=in action=allow protocol=TCP localport=3389
-
-          if (Get-Service -Name TermService -ErrorAction SilentlyContinue) {
-              Restart-Service -Name TermService -Force
-          }
-
-      - name: Create RDP User
+      - name: Preparar perfil do Skyro (setup_user como Skyro)
         shell: powershell
         run: |
-          $username = "Skyro"
+          Start-ScheduledTask -TaskName 'FlycodeFirstLogon' -ErrorAction SilentlyContinue
+          $ready = 'C:\flycode\user_ready.txt'
+          for ($i = 0; $i -lt 120 -and -not (Test-Path $ready); $i++) { Start-Sleep -Seconds 5 }
+          Get-Content C:\flycode\setup_user.log -Tail 40 -ErrorAction SilentlyContinue
+          if (Test-Path $ready) { Write-Host 'perfil Skyro pronto (user_ready.txt)' }
+          else { Write-Warning 'setup_user nao terminou em 10 min; segue mesmo assim' }
 
-          $upper = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.ToCharArray()
-          $lower = 'abcdefghijklmnopqrstuvwxyz'.ToCharArray()
-          $numbers = '0123456789'.ToCharArray()
-          $special = '!@#$%^&*()-_=+[]{}:,.?'.ToCharArray()
-
-          $passwordChars = @()
-          $passwordChars += $upper | Get-Random -Count 4
-          $passwordChars += $lower | Get-Random -Count 4
-          $passwordChars += $numbers | Get-Random -Count 4
-          $passwordChars += $special | Get-Random -Count 4
-
-          $password = -join ($passwordChars | Sort-Object { Get-Random })
-          $securePassword = ConvertTo-SecureString $password -AsPlainText -Force
-
-          if (Get-LocalUser -Name $username -ErrorAction SilentlyContinue) {
-              Remove-LocalUser -Name $username
-          }
-
-          New-LocalUser `
-            -Name $username `
-            -Password $securePassword `
-            -AccountNeverExpires `
-            -PasswordNeverExpires `
-            -UserMayNotChangePassword
-
-          Add-LocalGroupMember -Group "Administrators" -Member $username -ErrorAction SilentlyContinue
-          Add-LocalGroupMember -Group "Remote Desktop Users" -Member $username -ErrorAction SilentlyContinue
-
-          if (-not (Get-LocalUser -Name $username -ErrorAction SilentlyContinue)) {
-              throw "Failed to create RDP user."
-          }
-
-          "RDP_CREDS=User: $username | Password: $password" |
-            Out-File $env:GITHUB_ENV -Append -Encoding utf8
-
-      - name: Install Tailscale
+      - name: Sync inicial (snapshot do boot)
         shell: powershell
         run: |
-          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
-          $installerPath = "$env:TEMP\tailscale.msi"
-
-          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
-
-          Start-Process msiexec.exe `
-            -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" `
-            -Wait
-
-          Remove-Item $installerPath -Force
-
-      - name: Establish Tailscale Connection
-        shell: powershell
-        run: |
-          & "$env:ProgramFiles\Tailscale\tailscale.exe" up `
-            --authkey=${{ secrets.TAILSCALE_AUTH_KEY }} `
-            --hostname=gh-runner-$env:GITHUB_RUN_ID
-
-          $tsIP = $null
-          $retries = 0
-
-          while (-not $tsIP -and $retries -lt 10) {
-              $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
-
-              if (-not $tsIP) {
-                  Start-Sleep -Seconds 5
-              }
-
-              $retries++
+          $script = Join-Path $env:GITHUB_WORKSPACE 'persist\sync-private.ps1'
+          if (Test-Path $script) {
+            # uma passada imediata (sincrona) para garantir o estado no repo
+            try { & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $script -Once *> 'C:\flycode\sync-boot.log' } catch {}
+            Write-Host 'sync inicial executado; loop periodico roda na etapa Manter conexao'
+          } else {
+            Write-Warning "sync-private.ps1 nao encontrado"
           }
 
-          if (-not $tsIP) {
-              Write-Error "Tailscale IP not assigned. Exiting."
-              exit 1
-          }
-
-          "TAILSCALE_IP=$tsIP" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
-
-      - name: Verify RDP Accessibility
+      - name: Verificar RDP
         shell: powershell
         run: |
+          if (-not $env:TAILSCALE_IP) {
+            Write-Warning 'TAILSCALE_IP vazio: Tailscale nao conectou neste boot'
+            exit 0
+          }
           $connected = $false
-
           for ($i = 1; $i -le 6; $i++) {
-              $result = Test-NetConnection `
-                -ComputerName $env:TAILSCALE_IP `
-                -Port 3389 `
-                -WarningAction SilentlyContinue
-
-              if ($result.TcpTestSucceeded) {
-                  $connected = $true
-                  break
-              }
-
+              $result = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389 -WarningAction SilentlyContinue
+              if ($result.TcpTestSucceeded) { $connected = $true; break }
               Start-Sleep -Seconds 5
           }
+          if (-not $connected) { Write-Warning "RDP 3389 nao respondeu em $env:TAILSCALE_IP" }
+          else { Write-Host "RDP acessivel em $($env:TAILSCALE_IP):3389 (usuario Skyro)" }
 
-          if (-not $connected) {
-              throw "RDP port 3389 is not reachable."
-          }
-
-      - name: Maintain Connection
+      - name: Manter conexao + auto-continuar
         shell: powershell
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
         run: |
-          Write-Host ""
+          $repo = "${{ github.repository }}"
+          $syncScript = Join-Path $env:GITHUB_WORKSPACE 'persist\sync-private.ps1'
+          $syncLog = 'C:\flycode\sync-loop.log'
+          $lastSync = [DateTime]::MinValue
+          $lastDb = [DateTime]::MinValue
+          $startEpoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+          $f = 'C:\flycode\job_start_epoch.txt'
+          if (Test-Path $f) {
+            $raw = (Get-Content $f -Raw).Trim()
+            $parsed = 0L
+            if ([long]::TryParse($raw, [ref]$parsed)) { $startEpoch = $parsed }
+          }
+          $dispatchAtMin = 340   # 5h40 depois do inicio do job; o GitHub mata o job em 6h
+          $dispatched = $false
           Write-Host "======================================"
           Write-Host "RDP ACCESS"
-          Write-Host "======================================"
           Write-Host "Address : $env:TAILSCALE_IP"
           Write-Host "Username: Skyro"
-          Write-Host "Credentials: $env:RDP_CREDS"
+          Write-Host "(senha: secret RDP_PASSWORD; copia atual em Rinzler021/state/current.txt)"
           Write-Host "======================================"
-          Write-Host ""
-
           while ($true) {
-              Write-Host "[$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')] RDP Active"
-              Start-Sleep -Seconds 300
+            $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+            $elapsedMin = ($now - $startEpoch) / 60.0
+            $nowDt = Get-Date
+
+            # Sync periodico dentro desta etapa longa (processos em background de outra etapa sao encerrados pelo runner)
+            if ((Test-Path $syncScript) -and (($nowDt - $lastSync).TotalSeconds -ge 120)) {
+              $doDb = (($nowDt - $lastDb).TotalSeconds -ge 240)
+              try {
+                if ($doDb) {
+                  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $syncScript -Once *>> $syncLog
+                } else {
+                  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $syncScript -Once -NoDb *>> $syncLog
+                }
+              } catch { Add-Content -Path $syncLog -Value ("[{0}] sync erro: {1}" -f (Get-Date -Format 'HH:mm:ss'), $_.Exception.Message) -ErrorAction SilentlyContinue }
+              $lastSync = Get-Date
+              if ($doDb) { $lastDb = $lastSync }
+            }
+
+            if (-not $dispatched -and $elapsedMin -ge $dispatchAtMin) {
+              # Snapshot final (git + bancos + perfis) imediatamente antes do handoff
+              if (Test-Path $syncScript) {
+                try {
+                  & powershell.exe -NoProfile -ExecutionPolicy Bypass -File $syncScript -Once *>> $syncLog
+                } catch {
+                  Add-Content -Path $syncLog -Value ("[{0}] sync final erro: {1}" -f (Get-Date -Format 'HH:mm:ss'), $_.Exception.Message) -ErrorAction SilentlyContinue
+                }
+                $lastSync = Get-Date
+                $lastDb = $lastSync
+              }
+              try {
+                $headers = @{
+                  Authorization = "Bearer $env:GH_PAT"
+                  Accept = 'application/vnd.github+json'
+                  'X-GitHub-Api-Version' = '2022-11-28'
+                }
+                Invoke-RestMethod -Method Post -Uri "https://api.github.com/repos/$repo/actions/workflows/main.yml/dispatches" -Headers $headers -ContentType 'application/json' -Body '{"ref":"main"}' | Out-Null
+                $dispatched = $true
+                Write-Host "[auto] proxima execucao disparada (handoff) em $(Get-Date -Format 'HH:mm:ss')"
+              } catch {
+                Write-Warning ("[auto] falha ao disparar proxima execucao: " + $_.Exception.Message)
+              }
+            }
+            $ts = Get-Date -Format 'yyyy-MM-dd HH:mm:ss'
+            Write-Host "[$ts] RDP Active | elapsed=${elapsedMin}min | dispatched=$dispatched"
+            Start-Sleep -Seconds 60
           }
-          
+
+      # Rede de seguranca dentro do proprio job: se qualquer etapa anterior falhar,
+      # dispara um substituto imediatamente (nao espera cron/watchdog).
+      - name: Auto-restart em caso de falha
+        if: failure()
+        shell: powershell
+        env:
+          GH_PAT: ${{ secrets.GH_PAT }}
+        run: |
+          $repo = "${{ github.repository }}"
+          $headers = @{
+            Authorization = "Bearer $env:GH_PAT"
+            Accept = 'application/vnd.github+json'
+            'X-GitHub-Api-Version' = '2022-11-28'
+          }
+          Start-Sleep -Seconds 20
+          try {
+            $runs = Invoke-RestMethod -Headers $headers -Uri "https://api.github.com/repos/$repo/actions/workflows/main.yml/runs?per_page=30"
+            $active = @($runs.workflow_runs | Where-Object { $_.id -ne [long]$env:GITHUB_RUN_ID -and ($_.status -eq 'in_progress' -or $_.status -eq 'queued') })
+            if ($active.Count -eq 0) {
+              Invoke-RestMethod -Method Post -Uri "https://api.github.com/repos/$repo/actions/workflows/main.yml/dispatches" -Headers $headers -ContentType 'application/json' -Body '{"ref":"main"}' | Out-Null
+              Write-Host '[autoheal] job falhou; proxima execucao disparada'
+            } else {
+              Write-Host "[autoheal] ja existe run ativo (id=$($active[0].id)); nao duplica"
+            }
+          } catch {
+            Write-Warning ("[autoheal] falha ao disparar proximo run: " + $_.Exception.Message)
+          }

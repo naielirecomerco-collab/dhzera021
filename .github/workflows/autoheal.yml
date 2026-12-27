@@ -1,0 +1,82 @@
+name: AutoHeal
+
+# Rede de seguranca principal: sempre que uma execucao do RDP terminar
+# (cancelada, falha ou timeout de 6h do runner), verifica se ainda existe
+# run ativo/enfileirado e dispara um novo main.yml na hora. Nao depende do
+# cron do GitHub (que atrasa); o schedule abaixo e apenas reserva.
+on:
+  workflow_run:
+    workflows: ["RDP"]
+    types: [completed]
+  schedule:
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: rdp-autoheal
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  actions: write
+
+jobs:
+  ensure-runner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Garantir runner RDP ativo
+        env:
+          GH_AUTH: ${{ secrets.GH_PAT || github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if [ -z "${GH_AUTH:-}" ]; then echo "sem token (GH_PAT ausente)"; exit 1; fi
+          api="https://api.github.com/repos/$REPO/actions/workflows/main.yml/runs"
+          auth="Authorization: Bearer $GH_AUTH"
+          acc="Accept: application/vnd.github+json"
+          ver="X-GitHub-Api-Version: 2022-11-28"
+
+          check() {
+            running=$(curl -sS -H "$auth" -H "$acc" -H "$ver" "$api?status=in_progress&per_page=1" | jq -r '.total_count // 0')
+            queued=$(curl -sS -H "$auth" -H "$acc" -H "$ver" "$api?status=queued&per_page=1" | jq -r '.total_count // 0')
+          }
+
+          check
+          echo "main.yml: in_progress=$running queued=$queued"
+          if [ "$running" -ne 0 ] || [ "$queued" -ne 0 ]; then
+            echo 'runner RDP ativo; nada a fazer'
+            exit 0
+          fi
+
+          # Evita loop apertado se o boot estiver falhando sempre em poucos minutos.
+          recent=$(curl -sS -H "$auth" -H "$acc" -H "$ver" "$api?status=completed&per_page=5")
+          fastfails=$(printf '%s' "$recent" | jq '[.workflow_runs[] | select(.conclusion != "success" and ((.updated_at | fromdateiso8601) - (.created_at | fromdateiso8601)) < 180)] | length' 2>/dev/null || echo 0)
+          echo "falhas rapidas recentes: ${fastfails:-0}"
+          if [ "${fastfails:-0}" -ge 3 ]; then
+            echo '3+ falhas rapidas seguidas; aguardando 180s antes de tentar de novo'
+            sleep 180
+            check
+            echo "recheck pos-espera: in_progress=$running queued=$queued"
+            if [ "$running" -ne 0 ] || [ "$queued" -ne 0 ]; then
+              echo 'runner RDP ativo; nada a fazer'
+              exit 0
+            fi
+          fi
+
+          # Pequeno intervalo + rechecagem para nao disputar com o handoff do proprio job.
+          sleep 15
+          check
+          echo "recheck: in_progress=$running queued=$queued"
+          if [ "$running" -ne 0 ] || [ "$queued" -ne 0 ]; then
+            echo 'outro run apareceu; nao duplica'
+            exit 0
+          fi
+
+          code=$(curl -sS -o /tmp/dispatch.out -w '%{http_code}' -X POST \
+            -H "$auth" -H "$acc" -H "$ver" -H 'Content-Type: application/json' \
+            -d '{"ref":"main"}' \
+            "https://api.github.com/repos/$REPO/actions/workflows/main.yml/dispatches")
+          echo "dispatch http=$code"
+          cat /tmp/dispatch.out || true
+          test "$code" = "204"
